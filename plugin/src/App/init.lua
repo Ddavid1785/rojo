@@ -1,4 +1,5 @@
 local ChangeHistoryService = game:GetService("ChangeHistoryService")
+local CoreGui = game:GetService("CoreGui")
 local Players = game:GetService("Players")
 local ServerStorage = game:GetService("ServerStorage")
 local RunService = game:GetService("RunService")
@@ -138,6 +139,7 @@ function App:init()
 	})
 
 	if RunService:IsEdit() then
+		self:createAgentControl()
 		self:checkForUpdates()
 
 		self:startSyncReminderPolling()
@@ -174,6 +176,10 @@ function App:init()
 end
 
 function App:willUnmount()
+	self.agentEndpoint = nil
+	if self.agentControl then
+		self.agentControl:Destroy()
+	end
 	self:endSession()
 
 	self.waypointConnection:Disconnect()
@@ -715,6 +721,7 @@ function App:startSession()
 			-- disconnection was from an error.
 			if details ~= nil then
 				Log.warn("Disconnected from an error: {}", details)
+				self:scheduleAgentReconnect()
 
 				self:setState({
 					appStatus = AppStatus.Error,
@@ -741,6 +748,12 @@ function App:startSession()
 	serveSession:setConfirmCallback(function(instanceMap, patch, serverInfo)
 		if PatchSet.isEmpty(patch) then
 			Log.trace("Accepting patch without confirmation because it is empty")
+			return "Accept"
+		end
+
+		-- Sessions started through RojoAgentControl have no one to confirm them
+		if self.agentEndpoint ~= nil then
+			Log.trace("Accepting patch without confirmation because an agent started this session")
 			return "Accept"
 		end
 
@@ -850,6 +863,105 @@ function App:endSession()
 	end
 
 	Log.trace("Session terminated by user")
+end
+
+-- Agent control: lets automation (for example Studio MCP's execute_luau) drive
+-- sessions without clicking. Invoke CoreGui.RojoAgentControl with:
+--   "connect", { host = "localhost", port = 34872 } -> status after connecting
+--   "disconnect" -> status
+--   "status" -> { status, address, projectName, error, agent }
+-- Agent sessions skip the accept prompt and reconnect after server errors.
+local AGENT_CONNECT_TIMEOUT = 30
+local AGENT_RECONNECT_INTERVAL = 2
+
+function App:getAgentStatus()
+	return {
+		status = self.state.appStatus,
+		address = if self.state.appStatus == AppStatus.Connected then self.state.address else nil,
+		projectName = if self.state.appStatus == AppStatus.Connected then self.state.projectName else nil,
+		error = if self.state.appStatus == AppStatus.Error then self.state.errorMessage else nil,
+		agent = self.agentEndpoint ~= nil,
+	}
+end
+
+function App:agentConnect(options)
+	if type(options) ~= "table" or tonumber(options.port) == nil then
+		error("connect expects { host: string?, port: number }")
+	end
+	local host = if type(options.host) == "string" and #options.host > 0 then options.host else Config.defaultHost
+	local port = tostring(tonumber(options.port))
+
+	self.agentEndpoint = nil
+	self:endSession()
+	self.setHost(host)
+	self.setPort(port)
+	self.agentEndpoint = { host = host, port = port }
+	self:startSession()
+
+	local deadline = os.clock() + AGENT_CONNECT_TIMEOUT
+	local started = false
+	while os.clock() < deadline do
+		local status = self.state.appStatus
+		if status == AppStatus.Connected or status == AppStatus.Error then
+			break
+		elseif status ~= AppStatus.NotConnected then
+			started = true
+		elseif started then
+			break
+		end
+		task.wait(0.1)
+	end
+	return self:getAgentStatus()
+end
+
+function App:scheduleAgentReconnect()
+	local endpoint = self.agentEndpoint
+	if endpoint == nil or self.agentReconnecting then
+		return
+	end
+	self.agentReconnecting = true
+
+	task.spawn(function()
+		while self.agentEndpoint == endpoint and self.serveSession == nil do
+			task.wait(AGENT_RECONNECT_INTERVAL)
+			if self.agentEndpoint ~= endpoint or self.serveSession ~= nil then
+				break
+			end
+			self.setHost(endpoint.host)
+			self.setPort(endpoint.port)
+			local found = self:findActiveServer():await()
+			if found and self.agentEndpoint == endpoint and self.serveSession == nil then
+				Log.info("Agent session reconnecting to {}:{}", endpoint.host, endpoint.port)
+				self:startSession()
+			end
+		end
+		self.agentReconnecting = false
+	end)
+end
+
+function App:createAgentControl()
+	local existing = CoreGui:FindFirstChild("RojoAgentControl")
+	if existing then
+		existing:Destroy()
+	end
+
+	local control = Instance.new("BindableFunction")
+	control.Name = "RojoAgentControl"
+	control.Archivable = false
+	control.OnInvoke = function(command, options)
+		if command == "connect" then
+			return self:agentConnect(options)
+		elseif command == "disconnect" then
+			self.agentEndpoint = nil
+			self:endSession()
+			return self:getAgentStatus()
+		elseif command == "status" then
+			return self:getAgentStatus()
+		end
+		error(`Unknown command '{tostring(command)}'; expected connect, disconnect or status`)
+	end
+	control.Parent = CoreGui
+	self.agentControl = control
 end
 
 function App:render()
