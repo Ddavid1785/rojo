@@ -189,15 +189,25 @@ function ServeSession:hookPostcommit(callback)
 	end
 end
 
-function ServeSession:start()
+function ServeSession:start(expectedProjectName)
 	self:__setStatus(Status.Connecting)
 	self:setLoadingText("Connecting to server...")
 
 	self.__apiContext
 		:connect()
 		:andThen(function(serverInfo)
+			-- Check the actual handshake on every attempt, including retries after port reuse.
+			if expectedProjectName and serverInfo.projectName ~= expectedProjectName then
+				return Promise.reject("Refusing to sync a different Rojo checkout: " .. serverInfo.projectName)
+			end
+			if self.__status == Status.Disconnected then
+				return Promise.reject("Rojo session stopped")
+			end
 			self:setLoadingText("Loading initial data from server...")
 			return self:__initialSync(serverInfo):andThen(function()
+				if self.__status == Status.Disconnected then
+					return
+				end
 				self:setLoadingText("Starting sync loop...")
 				self:__setStatus(Status.Connected, serverInfo.projectName)
 				self:__applyGameAndPlaceId(serverInfo)
@@ -486,6 +496,9 @@ end
 
 function ServeSession:__initialSync(serverInfo)
 	return self.__apiContext:read({ serverInfo.rootInstanceId }):andThen(function(readResponseBody)
+		if self.__status == Status.Disconnected then
+			return Promise.reject("Rojo session stopped")
+		end
 		-- Tell the API Context that we're up-to-date with the version of
 		-- the tree defined in this response.
 		self.__apiContext:setMessageCursor(readResponseBody.messageCursor)
@@ -527,7 +540,7 @@ function ServeSession:__initialSync(serverInfo)
 			userDecision = self.__userConfirmCallback(self.__instanceMap, catchUpPatch, serverInfo)
 		end
 
-		if userDecision == "Abort" then
+		if self.__status == Status.Disconnected or userDecision == "Abort" then
 			return Promise.reject("Aborted Rojo sync operation")
 		elseif userDecision == "Reject" then
 			if not self.__twoWaySync then

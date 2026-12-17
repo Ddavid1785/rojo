@@ -31,6 +31,8 @@ Making a new release? Simply add the new header with the version and date undern
 
 ## Unreleased
 
+* Agent plugin 7.8.0-agent.1 checks checkout ownership on connect and reconnect. Automation can verify script contents with `waitForSync` before starting a playtest.
+
 ## [7.8.0] (December 15th, 2026)
 
 * LocalizationTables no longer report as changed when nothing changes. ([#1333])

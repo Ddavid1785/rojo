@@ -1,0 +1,31 @@
+name: Release agent plugin
+
+on:
+  push:
+    tags: ["*-agent.*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+      - uses: CompeyDev/setup-rokit@v0.1.2
+        with:
+          version: v1.1.0
+      - name: Build and verify plugin version
+        run: |
+          grep -Fx "local PLUGIN_VERSION = \"$GITHUB_REF_NAME\"" plugin/src/AgentControl.lua
+          rojo build plugin.project.json --output Rojo.rbxm
+          sha256sum Rojo.rbxm > Rojo.rbxm.sha256
+      - name: Publish plugin and checksum
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" --verify-tag --title "Rojo Agent $GITHUB_REF_NAME" \
+            --notes "Requires checkout-aware template tooling. Install with npm run tool -- rojo install and reopen Studio." \
+            Rojo.rbxm Rojo.rbxm.sha256
