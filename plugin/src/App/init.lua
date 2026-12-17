@@ -12,6 +12,7 @@ local Roact = require(Packages.Roact)
 local Log = require(Packages.Log)
 local Promise = require(Packages.Promise)
 
+local AgentControl = require(Plugin.AgentControl)
 local Assets = require(Plugin.Assets)
 local Version = require(Plugin.Version)
 local Config = require(Plugin.Config)
@@ -164,7 +165,7 @@ function App:init()
 	end
 	self.autoConnectPlaytestServerListener = Settings:onChanged("autoConnectPlaytestServer", function(enabled)
 		if enabled then
-			if self:isAutoConnectPlaytestServerWriteable() and self.serveSession ~= nil then
+			if self:isAutoConnectPlaytestServerWriteable() and self.serveSession ~= nil and not self.agentEndpoint then
 				-- Write the existing session
 				local baseUrl = self.serveSession.__apiContext.__baseUrl
 				self:setRunningConnectionInfo(baseUrl)
@@ -421,7 +422,11 @@ function App:tryAutoReconnect()
 	return self:findActiveServer()
 		:andThen(function(serverInfo)
 			-- change
-			if serverInfo.projectName == priorSyncInfo.projectName then
+			if
+				not self.serveSession
+				and not self.agentEndpoint
+				and serverInfo.projectName == priorSyncInfo.projectName
+			then
 				Log.trace("Auto-reconnect found matching server, reconnecting...")
 				self:addNotification({
 					text = `Auto-reconnect discovered project '{serverInfo.projectName}'...`,
@@ -606,9 +611,20 @@ function App:useRunningConnectionInfo()
 	self.setPort(port)
 end
 
-function App:startSession()
+function App:startSession(endpoint)
+	if self.serveSession then
+		return
+	end
+	-- Only explicit agent starts may bypass confirmation. A manual start cancels pending retries.
+	self.agentEndpoint = endpoint
+	if endpoint then
+		self.setHost(endpoint.host)
+		self.setPort(endpoint.port)
+		endpoint.sync = { ready = false, unappliedChanges = 0 }
+	end
 	local claimedLock, priorOwner = self:claimSyncLock()
 	if not claimedLock then
+		self.agentEndpoint = nil
 		local msg = string.format("Could not sync because user '%s' is already syncing", tostring(priorOwner))
 
 		Log.warn(msg)
@@ -634,7 +650,7 @@ function App:startSession()
 
 	local serveSession = ServeSession.new({
 		apiContext = apiContext,
-		twoWaySync = Settings:get("twoWaySync"),
+		twoWaySync = endpoint == nil and Settings:get("twoWaySync"),
 	})
 
 	serveSession:setUpdateLoadingTextCallback(function(text: string)
@@ -644,12 +660,27 @@ function App:startSession()
 	end)
 
 	self.cleanupPrecommit = serveSession:hookPrecommit(function(patch, instanceMap)
+		if endpoint then
+			endpoint.sync = {
+				ready = false,
+				applying = (endpoint.sync.applying or 0) + 1,
+				unappliedChanges = endpoint.sync.unappliedChanges,
+			}
+		end
 		-- Build new tree for patch
 		self:setState({
 			patchTree = PatchTree.build(patch, instanceMap, { "Property", "Old", "New" }),
 		})
 	end)
 	self.cleanupPostcommit = serveSession:hookPostcommit(function(patch, instanceMap, unappliedPatch)
+		if self.serveSession ~= serveSession then
+			return
+		end
+		if endpoint then
+			endpoint.sync.applying -= 1
+			-- A later successful patch cannot establish whether an earlier failure was fixed.
+			endpoint.sync.unappliedChanges += PatchSet.countInstances(unappliedPatch)
+		end
 		local now = DateTime.now().UnixTimestamp
 		self:setState(function(prevState)
 			local oldPatchData = prevState.patchData
@@ -677,6 +708,9 @@ function App:startSession()
 	end)
 
 	serveSession:onStatusChanged(function(status, details)
+		if self.serveSession ~= serveSession then
+			return
+		end
 		if status == ServeSession.Status.Connecting then
 			if self.dismissSyncReminder then
 				self.dismissSyncReminder()
@@ -691,9 +725,16 @@ function App:startSession()
 				text = "Connecting to session...",
 			})
 		elseif status == ServeSession.Status.Connected then
-			self.knownProjects[details] = true
-			self:setPriorSyncInfo(host, port, details)
-			self:setRunningConnectionInfo(baseUrl)
+			if endpoint then
+				-- Do not inherit a saved manual playtest URL from another checkout.
+				self:clearRunningConnectionInfo()
+				endpoint.sessionId = apiContext.__sessionId
+				endpoint.retryDelay = 2
+			else
+				self.knownProjects[details] = true
+				self:setPriorSyncInfo(host, port, details)
+				self:setRunningConnectionInfo(baseUrl)
+			end
 
 			local address = ("%s:%s"):format(host, port)
 			self:setState({
@@ -721,7 +762,18 @@ function App:startSession()
 			-- disconnection was from an error.
 			if details ~= nil then
 				Log.warn("Disconnected from an error: {}", details)
-				self:scheduleAgentReconnect()
+				if endpoint and endpoint.sessionId then
+					endpoint.sync = { ready = false, unappliedChanges = 0, lastError = tostring(details) }
+					local delay = endpoint.retryDelay
+					endpoint.retryDelay = math.min(delay * 2, 30)
+					task.delay(delay, function()
+						if self.agentEndpoint == endpoint and not self.serveSession then
+							self:startSession(endpoint)
+						end
+					end)
+				else
+					self.agentEndpoint = nil
+				end
 
 				self:setState({
 					appStatus = AppStatus.Error,
@@ -752,8 +804,8 @@ function App:startSession()
 		end
 
 		-- Sessions started through RojoAgentControl have no one to confirm them
-		if self.agentEndpoint ~= nil then
-			Log.trace("Accepting patch without confirmation because an agent started this session")
+		if endpoint and self.agentEndpoint == endpoint then
+			Log.trace("Accepting patch for verified agent session")
 			return "Accept"
 		end
 
@@ -837,12 +889,12 @@ function App:startSession()
 		return self.confirmationEvent:Wait()
 	end)
 
-	serveSession:start()
-
 	self.serveSession = serveSession
+	serveSession:start(endpoint and endpoint.projectName)
 end
 
 function App:endSession()
+	self.agentEndpoint = nil
 	if self.serveSession == nil then
 		return
 	end
@@ -865,80 +917,6 @@ function App:endSession()
 	Log.trace("Session terminated by user")
 end
 
--- Agent control: lets automation (for example Studio MCP's execute_luau) drive
--- sessions without clicking. Invoke CoreGui.RojoAgentControl with:
---   "connect", { host = "localhost", port = 34872 } -> status after connecting
---   "disconnect" -> status
---   "status" -> { status, address, projectName, error, agent }
--- Agent sessions skip the accept prompt and reconnect after server errors.
-local AGENT_CONNECT_TIMEOUT = 30
-local AGENT_RECONNECT_INTERVAL = 2
-
-function App:getAgentStatus()
-	return {
-		status = self.state.appStatus,
-		address = if self.state.appStatus == AppStatus.Connected then self.state.address else nil,
-		projectName = if self.state.appStatus == AppStatus.Connected then self.state.projectName else nil,
-		error = if self.state.appStatus == AppStatus.Error then self.state.errorMessage else nil,
-		agent = self.agentEndpoint ~= nil,
-	}
-end
-
-function App:agentConnect(options)
-	if type(options) ~= "table" or tonumber(options.port) == nil then
-		error("connect expects { host: string?, port: number }")
-	end
-	local host = if type(options.host) == "string" and #options.host > 0 then options.host else Config.defaultHost
-	local port = tostring(tonumber(options.port))
-
-	self.agentEndpoint = nil
-	self:endSession()
-	self.setHost(host)
-	self.setPort(port)
-	self.agentEndpoint = { host = host, port = port }
-	self:startSession()
-
-	local deadline = os.clock() + AGENT_CONNECT_TIMEOUT
-	local started = false
-	while os.clock() < deadline do
-		local status = self.state.appStatus
-		if status == AppStatus.Connected or status == AppStatus.Error then
-			break
-		elseif status ~= AppStatus.NotConnected then
-			started = true
-		elseif started then
-			break
-		end
-		task.wait(0.1)
-	end
-	return self:getAgentStatus()
-end
-
-function App:scheduleAgentReconnect()
-	local endpoint = self.agentEndpoint
-	if endpoint == nil or self.agentReconnecting then
-		return
-	end
-	self.agentReconnecting = true
-
-	task.spawn(function()
-		while self.agentEndpoint == endpoint and self.serveSession == nil do
-			task.wait(AGENT_RECONNECT_INTERVAL)
-			if self.agentEndpoint ~= endpoint or self.serveSession ~= nil then
-				break
-			end
-			self.setHost(endpoint.host)
-			self.setPort(endpoint.port)
-			local found = self:findActiveServer():await()
-			if found and self.agentEndpoint == endpoint and self.serveSession == nil then
-				Log.info("Agent session reconnecting to {}:{}", endpoint.host, endpoint.port)
-				self:startSession()
-			end
-		end
-		self.agentReconnecting = false
-	end)
-end
-
 function App:createAgentControl()
 	local existing = CoreGui:FindFirstChild("RojoAgentControl")
 	if existing then
@@ -949,16 +927,7 @@ function App:createAgentControl()
 	control.Name = "RojoAgentControl"
 	control.Archivable = false
 	control.OnInvoke = function(command, options)
-		if command == "connect" then
-			return self:agentConnect(options)
-		elseif command == "disconnect" then
-			self.agentEndpoint = nil
-			self:endSession()
-			return self:getAgentStatus()
-		elseif command == "status" then
-			return self:getAgentStatus()
-		end
-		error(`Unknown command '{tostring(command)}'; expected connect, disconnect or status`)
+		return AgentControl.invoke(self, command, options)
 	end
 	control.Parent = CoreGui
 	self.agentControl = control
