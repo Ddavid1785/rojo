@@ -19,7 +19,7 @@ jobs:
           version: v1.1.0
       - name: Build and verify plugin version
         run: |
-          grep -Fx "local PLUGIN_VERSION = \"$GITHUB_REF_NAME\"" plugin/src/AgentControl.lua
+          grep -Fx "local BUILD_VERSION = \"$GITHUB_REF_NAME\"" plugin/src/AgentControl.lua
           rojo build plugin.project.json --output Rojo.rbxm
           sha256sum Rojo.rbxm > Rojo.rbxm.sha256
       - name: Publish plugin and checksum

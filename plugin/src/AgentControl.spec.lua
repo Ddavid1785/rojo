@@ -24,6 +24,12 @@ return function()
 		end
 	end)
 
+	it("reports the build separately from the control contract older checkouts require", function()
+		local result = AgentControl.invoke({ state = {} }, "status")
+		expect(result.pluginVersion).to.equal("7.8.0-agent.1")
+		expect(result.buildVersion).to.equal("7.8.0-agent.2")
+	end)
+
 	it("protects manual sessions and rejects foreign connects, waits and disconnects", function()
 		local app = {
 			state = { projectName = options.projectName },

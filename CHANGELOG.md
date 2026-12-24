@@ -32,6 +32,7 @@ Making a new release? Simply add the new header with the version and date undern
 ## Unreleased
 
 * Agent plugin 7.8.0-agent.1 checks checkout ownership on connect and reconnect. Automation can verify script contents with `waitForSync` before starting a playtest.
+* Agent plugin 7.8.0-agent.2 verifies large games faster. `waitForSync` accepts BLAKE3 source hashes, and `status` reports `buildVersion`. Checkouts that send the older numeric hashes keep working.
 
 ## [7.8.0] (December 15th, 2026)
 
