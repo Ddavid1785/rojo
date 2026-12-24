@@ -1,7 +1,12 @@
 local AgentSync = require(script.Parent.AgentSync)
 local Config = require(script.Parent.Config)
 
+-- One installed plugin serves every checkout on the machine, and checkouts on
+-- older templates accept only this exact version, both from `status` and from
+-- this file. It names the control contract, which this build still implements
+-- in full. Newer templates and the release tag use the build version instead.
 local PLUGIN_VERSION = "7.8.0-agent.1"
+local BUILD_VERSION = "7.8.0-agent.2"
 local AgentControl = {}
 
 local function status(app)
@@ -11,6 +16,7 @@ local function status(app)
 	local connected = state == "Connected"
 	return {
 		pluginVersion = PLUGIN_VERSION,
+		buildVersion = BUILD_VERSION,
 		protocolVersion = Config.protocolVersion,
 		status = state,
 		address = if connected then app.state.address else nil,
