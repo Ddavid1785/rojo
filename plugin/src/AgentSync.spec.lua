@@ -81,8 +81,7 @@ return function()
 		duplicate.Parent = container
 		expect(AgentSync.verify(dataModel, { module }, roots)).to.equal(false)
 		duplicate.Name = "Elsewhere"
-		source:Clone().Parent = duplicate
-		source:Clone().Parent = duplicate
+		duplicate:Clone().Parent = container
 		expect(AgentSync.verify(dataModel, { module }, roots)).to.equal(true)
 		duplicate:Destroy()
 		local wrongClass = { path = module.path, className = "Script", hash = module.hash }
