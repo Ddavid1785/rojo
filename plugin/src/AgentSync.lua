@@ -5,7 +5,11 @@ local scriptClasses = { Script = true, LocalScript = true, ModuleScript = true }
 -- The template hashes files as UTF-8 without a byte order mark and with Unix
 -- line endings, even when they were checked out differently.
 local function normalize(source)
-	source = source:gsub("^\239\187\191", ""):gsub("\r\n", "\n")
+	source = source:gsub("^\239\187\191", "")
+	-- Scanning with gsub costs as much as djb2, and few sources need it.
+	if source:find("\r\n", 1, true) then
+		source = source:gsub("\r\n", "\n")
+	end
 	return source
 end
 
